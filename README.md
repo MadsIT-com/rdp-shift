@@ -2,12 +2,14 @@
 
 **Shift from `mstsc` without shifting your security expectations.**
 
+**Current release: 0.5.0**
+
 RDPShift is a profile-free KDE launcher for XFreeRDP 3, built for Windows
 administrators moving their daily work to Debian. It keeps the familiar
 “enter a computer and connect” workflow without building a recoverable list of
 your infrastructure or retaining credentials.
 
-The current target is Debian 13 with KDE Plasma and Wayland.
+RDPShift supports Debian 13 with KDE Plasma and Wayland.
 
 ## Why it exists
 
