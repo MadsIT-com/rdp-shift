@@ -16,6 +16,18 @@ Certificates can contain hostnames in their subject or Subject Alternative
 Name fields. RDPShift instead keeps an opaque host tag and an encrypted
 SHA-256 certificate fingerprint.
 
+## Updates stay with Debian
+
+RDPShift does not bundle its own RDP implementation. It launches the XFreeRDP
+package maintained by Debian, so normal `apt` upgrades deliver FreeRDP security
+and bug fixes through the same trusted update path as the rest of the system.
+There is no separate full client, private protocol copy, or extra updater that
+can quietly fall behind.
+
+The small wrapper may occasionally need a compatibility or interface update,
+but the security-sensitive RDP engine remains Debian's package—not frozen
+inside RDPShift.
+
 ## Privacy and certificate behavior
 
 - No connection profiles, recent-host list, saved usernames, or saved
