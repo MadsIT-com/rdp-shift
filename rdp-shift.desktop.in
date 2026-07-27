@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=RDPShift
+GenericName=Remote Desktop Client
+Comment=Connect without saving profiles or credentials
+Exec=@RDP_SHIFT_EXEC@
+Icon=computer
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=RDP;remote;desktop;mstsc;
+StartupNotify=true
+StartupWMClass=rdp-shift
+NoDisplay=false

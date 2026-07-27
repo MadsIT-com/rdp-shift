@@ -1,0 +1,779 @@
+#!/usr/bin/python3
+"""Privacy-focused, profile-free graphical RDP launcher for KDE."""
+
+from __future__ import annotations
+
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+
+import dbus
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from PyQt6.QtCore import QEventLoop, QTimer, Qt
+from PyQt6.QtGui import QIcon
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QProgressDialog,
+    QPushButton,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+TITLE = "RDPShift"
+VERSION = "0.5.0"
+FREERDP = "/usr/bin/xfreerdp3"
+WALLET_FOLDER = "RDPShift"
+WALLET_ENTRY = "hostname-hmac-key"
+WALLET_APP_ID = "rdp-shift"
+DB_VERSION = 1
+KWALLET_SERVICES = (
+    ("org.kde.kwalletd6", "/modules/kwalletd6"),
+    ("org.kde.kwalletd5", "/modules/kwalletd5"),
+)
+_QT_APPLICATION: QApplication | None = None
+
+
+class RDPShiftError(Exception):
+    pass
+
+
+@dataclass
+class Credentials:
+    username: str
+    password: str
+    domain: str
+
+    def clear(self) -> None:
+        self.username = ""
+        self.password = ""
+        self.domain = ""
+
+
+@dataclass(frozen=True)
+class ConnectionOptions:
+    resolution: str = "80%"
+    fullscreen: bool = False
+    clipboard_text: bool = True
+    clipboard_files: bool = False
+
+
+def qt_application() -> QApplication:
+    global _QT_APPLICATION
+    application = QApplication.instance()
+    if application is None:
+        application = QApplication([sys.argv[0]])
+        application.setApplicationName(TITLE)
+        application.setApplicationDisplayName(TITLE)
+        application.setDesktopFileName("rdp-shift")
+        application.setWindowIcon(QIcon.fromTheme("computer"))
+    assert isinstance(application, QApplication)
+    _QT_APPLICATION = application
+    return application
+
+
+class ConnectionDialog(QDialog):
+    """MSTSC-style destination prompt with deliberately non-persistent options."""
+
+    RESOLUTIONS = (
+        ("Automatic (80% of desktop)", "80%"),
+        ("1920 × 1080", "1920x1080"),
+        ("1600 × 900", "1600x900"),
+        ("1366 × 768", "1366x768"),
+        ("1280 × 720", "1280x720"),
+        ("1024 × 768", "1024x768"),
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(TITLE)
+        self.setWindowIcon(QIcon.fromTheme("computer"))
+        self.setMinimumWidth(480)
+
+        layout = QVBoxLayout(self)
+        heading = QLabel("<b>Connect to a remote computer</b>")
+        explanation = QLabel(
+            "Enter a hostname or IP address. No connection profile or recent-host "
+            "entry will be saved."
+        )
+        explanation.setWordWrap(True)
+        layout.addWidget(heading)
+        layout.addWidget(explanation)
+
+        computer_form = QFormLayout()
+        self.computer = QLineEdit()
+        self.computer.setPlaceholderText("Hostname or IP address[:port]")
+        computer_form.addRow("&Computer:", self.computer)
+        layout.addLayout(computer_form)
+
+        self.advanced_button = QToolButton()
+        self.advanced_button.setText("Advanced options")
+        self.advanced_button.setCheckable(True)
+        self.advanced_button.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.advanced_button.setArrowType(Qt.ArrowType.RightArrow)
+        self.advanced_button.toggled.connect(self._toggle_advanced)
+        layout.addWidget(self.advanced_button, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        self.advanced_panel = QWidget()
+        advanced_layout = QVBoxLayout(self.advanced_panel)
+        advanced_layout.setContentsMargins(0, 0, 0, 0)
+
+        display_group = QGroupBox("Display")
+        display_form = QFormLayout(display_group)
+        self.resolution = QComboBox()
+        for label, value in self.RESOLUTIONS:
+            self.resolution.addItem(label, value)
+        display_form.addRow("Initial &resolution:", self.resolution)
+        self.fullscreen = QCheckBox("Start in full-screen mode")
+        self.fullscreen.toggled.connect(lambda checked: self.resolution.setDisabled(checked))
+        display_form.addRow("", self.fullscreen)
+        advanced_layout.addWidget(display_group)
+
+        resources_group = QGroupBox("Local resources")
+        resources_layout = QVBoxLayout(resources_group)
+        self.clipboard_text = QCheckBox("Share clipboard text")
+        self.clipboard_text.setChecked(True)
+        self.clipboard_files = QCheckBox("Allow clipboard file transfer")
+        self.clipboard_files.setChecked(False)
+        self.clipboard_text.toggled.connect(self._update_clipboard_options)
+        resources_layout.addWidget(self.clipboard_text)
+        resources_layout.addWidget(self.clipboard_files)
+        clipboard_note = QLabel(
+            "File transfer is off by default. Drives, printers, smart cards, USB, "
+            "camera, and microphone are never redirected by this launcher."
+        )
+        clipboard_note.setWordWrap(True)
+        resources_layout.addWidget(clipboard_note)
+        advanced_layout.addWidget(resources_group)
+
+        self.advanced_panel.setVisible(False)
+        layout.addWidget(self.advanced_panel)
+
+        button_row = QHBoxLayout()
+        button_row.addStretch()
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        connect_button = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        assert isinstance(connect_button, QPushButton)
+        connect_button.setText("Connect")
+        connect_button.setIcon(QIcon.fromTheme("network-connect"))
+        connect_button.setEnabled(False)
+        self.computer.textChanged.connect(
+            lambda text: connect_button.setEnabled(bool(text.strip()))
+        )
+        self.buttons.accepted.connect(self._validate_and_accept)
+        self.buttons.rejected.connect(self.reject)
+        button_row.addWidget(self.buttons)
+        layout.addLayout(button_row)
+        self.computer.setFocus()
+
+    def _toggle_advanced(self, expanded: bool) -> None:
+        self.advanced_panel.setVisible(expanded)
+        self.advanced_button.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
+        self.adjustSize()
+
+    def _update_clipboard_options(self, enabled: bool) -> None:
+        self.clipboard_files.setEnabled(enabled)
+        if not enabled:
+            self.clipboard_files.setChecked(False)
+
+    def _validate_and_accept(self) -> None:
+        try:
+            parse_target(self.computer.text())
+        except RDPShiftError as error:
+            QMessageBox.warning(self, TITLE, str(error))
+            return
+        self.accept()
+
+    def values(self) -> tuple[tuple[str, int, str, str], ConnectionOptions]:
+        target = parse_target(self.computer.text())
+        resolution = str(self.resolution.currentData())
+        options = ConnectionOptions(
+            resolution=resolution,
+            fullscreen=self.fullscreen.isChecked(),
+            clipboard_text=self.clipboard_text.isChecked(),
+            clipboard_files=self.clipboard_files.isChecked(),
+        )
+        return target, options
+
+
+class CredentialsDialog(QDialog):
+    """A deliberately profile-free, KDE-themed credential prompt."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(f"Sign in — {TITLE}")
+        self.setWindowIcon(QIcon.fromTheme("dialog-password"))
+        self.setMinimumWidth(440)
+
+        layout = QVBoxLayout(self)
+        heading = QLabel("<b>Sign in to the remote computer</b>")
+        explanation = QLabel(
+            "Credentials are used for this connection only and are not saved."
+        )
+        explanation.setWordWrap(True)
+        layout.addWidget(heading)
+        layout.addWidget(explanation)
+
+        self.form = QFormLayout()
+        self.form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.username = QLineEdit()
+        self.username.setPlaceholderText("Username or user@example.com")
+        self.password = QLineEdit()
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password.setPlaceholderText("Password")
+        self.domain = QLineEdit()
+        self.domain.setPlaceholderText("Optional")
+        self.form.addRow("&Username:", self.username)
+        self.form.addRow("&Password:", self.password)
+        self.form.addRow("&Domain:", self.domain)
+        layout.addLayout(self.form)
+
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        connect_button = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        assert isinstance(connect_button, QPushButton)
+        connect_button.setText("Connect")
+        connect_button.setIcon(QIcon.fromTheme("network-connect"))
+        connect_button.setEnabled(False)
+        self.username.textChanged.connect(self._update_connect_button)
+        self.password.textChanged.connect(self._update_connect_button)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self.username.setFocus()
+
+    def _update_connect_button(self) -> None:
+        button = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if button is not None:
+            button.setEnabled(bool(self.username.text() and self.password.text()))
+
+    def values(self) -> Credentials:
+        credentials = Credentials(
+            self.username.text(),
+            self.password.text(),
+            self.domain.text(),
+        )
+        self.password.clear()
+        return credentials
+
+
+def parse_target(value: str) -> tuple[str, int, str, str]:
+    value = value.strip()
+    if not value or len(value) > 253 or any(ch.isspace() for ch in value):
+        raise RDPShiftError("Enter a valid hostname or IP address.")
+
+    port = 3389
+    if value.startswith("["):
+        match = re.fullmatch(r"\[([^\]]+)\](?::([0-9]{1,5}))?", value)
+        if not match:
+            raise RDPShiftError("The bracketed IPv6 address or port is invalid.")
+        host = match.group(1)
+        try:
+            host = ipaddress.IPv6Address(host).compressed
+        except ValueError as exc:
+            raise RDPShiftError("The IPv6 address is invalid.") from exc
+        if match.group(2):
+            port = int(match.group(2))
+        target = f"[{host}]:{port}"
+    elif value.count(":") > 1:
+        try:
+            host = ipaddress.IPv6Address(value).compressed
+        except ValueError as exc:
+            raise RDPShiftError("Use [IPv6-address]:port when specifying an IPv6 port.") from exc
+        target = f"[{host}]:{port}"
+    else:
+        host_text = value
+        if ":" in value:
+            host_text, port_text = value.rsplit(":", 1)
+            if not port_text.isdecimal():
+                raise RDPShiftError("The port must be a number.")
+            port = int(port_text)
+        if not 1 <= port <= 65535:
+            raise RDPShiftError("The port must be between 1 and 65535.")
+
+        host = host_text.rstrip(".").lower()
+        if not host:
+            raise RDPShiftError("Enter a valid hostname or IP address.")
+        try:
+            host = str(ipaddress.IPv4Address(host))
+        except ValueError:
+            if not re.fullmatch(r"[a-z0-9_.-]+", host):
+                raise RDPShiftError("The hostname contains unsupported characters.")
+            if any(not label or len(label) > 63 for label in host.split(".")):
+                raise RDPShiftError("The hostname is invalid.")
+        target = f"{host}:{port}"
+
+    if not 1 <= port <= 65535:
+        raise RDPShiftError("The port must be between 1 and 65535.")
+
+    identity = f"{host}\0{port}"
+    return host, port, target, identity
+
+
+def get_connection() -> tuple[tuple[str, int, str, str], ConnectionOptions]:
+    qt_application()
+    dialog = ConnectionDialog()
+    if dialog.exec() != QDialog.DialogCode.Accepted:
+        raise SystemExit(0)
+    return dialog.values()
+
+
+def get_credentials() -> Credentials:
+    qt_application()
+    dialog = CredentialsDialog()
+    if dialog.exec() != QDialog.DialogCode.Accepted:
+        raise SystemExit(0)
+    return dialog.values()
+
+
+def show_error(message: str) -> None:
+    qt_application()
+    QMessageBox.critical(None, TITLE, message)
+
+
+def run_with_progress(message: str, operation):
+    """Run a blocking network operation while keeping a native progress UI alive."""
+    qt_application()
+    progress = QProgressDialog(message, "", 0, 0)
+    progress.setWindowTitle(TITLE)
+    progress.setWindowIcon(QIcon.fromTheme("network-server"))
+    progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+    progress.setCancelButton(None)
+    progress.setMinimumDuration(0)
+    progress.setAutoClose(False)
+    progress.setAutoReset(False)
+    progress.show()
+
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rdp-shift-probe")
+    future = executor.submit(operation)
+    loop = QEventLoop()
+    timer = QTimer()
+    timer.setInterval(50)
+    timer.timeout.connect(lambda: loop.quit() if future.done() else None)
+    timer.start()
+    loop.exec()
+    timer.stop()
+    progress.close()
+    executor.shutdown(wait=True)
+    return future.result()
+
+
+def kwallet_interface() -> tuple[dbus.Interface, str]:
+    bus = dbus.SessionBus()
+    last_error: dbus.DBusException | None = None
+    for service, object_path in KWALLET_SERVICES:
+        try:
+            obj = bus.get_object(service, object_path)
+            wallet = dbus.Interface(obj, "org.kde.KWallet")
+            wallet_name = str(wallet.localWallet())
+            if not wallet_name:
+                raise RDPShiftError("KDE Wallet did not report a local wallet.")
+            return wallet, wallet_name
+        except dbus.DBusException as exc:
+            last_error = exc
+    raise RDPShiftError("KDE Wallet is unavailable.") from last_error
+
+
+def wallet_key() -> bytes:
+    try:
+        wallet, wallet_name = kwallet_interface()
+        handle = int(wallet.open(wallet_name, 0, WALLET_APP_ID))
+        if handle < 0:
+            raise RDPShiftError("KDE Wallet could not be opened.")
+        if not wallet.hasFolder(handle, WALLET_FOLDER, WALLET_APP_ID):
+            if not wallet.createFolder(handle, WALLET_FOLDER, WALLET_APP_ID):
+                raise RDPShiftError("The RDPShift folder could not be created in KDE Wallet.")
+
+        if wallet.hasEntry(handle, WALLET_FOLDER, WALLET_ENTRY, WALLET_APP_ID):
+            value = str(
+                wallet.readPassword(handle, WALLET_FOLDER, WALLET_ENTRY, WALLET_APP_ID)
+            )
+        else:
+            value = secrets.token_hex(32)
+            result = int(
+                wallet.writePassword(
+                    handle,
+                    WALLET_FOLDER,
+                    WALLET_ENTRY,
+                    value,
+                    WALLET_APP_ID,
+                )
+            )
+            if result != 0:
+                raise RDPShiftError("The RDPShift privacy key could not be saved in KDE Wallet.")
+    except dbus.DBusException as exc:
+        raise RDPShiftError("KDE Wallet is unavailable.") from exc
+
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise RDPShiftError("The RDPShift privacy key in KDE Wallet is invalid.")
+    return bytes.fromhex(value)
+
+
+def host_tag(key: bytes, identity: str) -> str:
+    return hmac.new(key, b"rdp-shift-host-v1\0" + identity.encode(), hashlib.sha256).hexdigest()
+
+
+def encryption_key(key: bytes) -> bytes:
+    return hmac.new(key, b"rdp-shift-fingerprint-key-v1", hashlib.sha256).digest()
+
+
+def seal_fingerprint(key: bytes, tag: str, fingerprint: bytes) -> str:
+    nonce = secrets.token_bytes(12)
+    ciphertext = AESGCM(encryption_key(key)).encrypt(nonce, fingerprint, tag.encode("ascii"))
+    return base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii")
+
+
+def open_fingerprint(key: bytes, tag: str, sealed: str) -> bytes:
+    try:
+        payload = base64.b64decode(sealed, altchars=b"-_", validate=True)
+        return AESGCM(encryption_key(key)).decrypt(
+            payload[:12], payload[12:], tag.encode("ascii")
+        )
+    except Exception as exc:
+        raise RDPShiftError("The certificate trust database is damaged or was altered.") from exc
+
+
+def database_paths() -> tuple[Path, Path]:
+    data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+    directory = data_home / "rdp-shift"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(directory, 0o700)
+    return directory / "trust.json", directory / "trust.lock"
+
+
+def read_record(key: bytes, tag: str) -> bytes | None:
+    database, lock_path = database_paths()
+    with lock_path.open("a+", encoding="utf-8") as lock:
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        if not database.exists():
+            return None
+        try:
+            data = json.loads(database.read_text(encoding="utf-8"))
+            if data.get("version") != DB_VERSION or not isinstance(data.get("entries"), dict):
+                raise ValueError("invalid schema")
+            sealed = data["entries"].get(tag)
+            if sealed is None:
+                return None
+            if not isinstance(sealed, str):
+                raise ValueError("invalid record")
+            fingerprint = open_fingerprint(key, tag, sealed)
+            if len(fingerprint) != 32:
+                raise ValueError("invalid fingerprint")
+            return fingerprint
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise RDPShiftError("The certificate trust database is damaged or unreadable.") from exc
+
+
+def write_record(key: bytes, tag: str, fingerprint: bytes) -> None:
+    database, lock_path = database_paths()
+    with lock_path.open("a+", encoding="utf-8") as lock:
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data: dict[str, object] = {"version": DB_VERSION, "entries": {}}
+        if database.exists():
+            try:
+                data = json.loads(database.read_text(encoding="utf-8"))
+                if data.get("version") != DB_VERSION or not isinstance(
+                    data.get("entries"), dict
+                ):
+                    raise ValueError("invalid schema")
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                raise RDPShiftError("The certificate trust database is damaged or unreadable.") from exc
+
+        entries = data["entries"]
+        assert isinstance(entries, dict)
+        entries[tag] = seal_fingerprint(key, tag, fingerprint)
+
+        fd, temporary_name = tempfile.mkstemp(prefix=".trust.", dir=database.parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as temporary:
+                json.dump(data, temporary, separators=(",", ":"), sort_keys=True)
+                temporary.write("\n")
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary_name, database)
+        finally:
+            try:
+                os.unlink(temporary_name)
+            except FileNotFoundError:
+                pass
+
+
+def receive_tpkt(connection: socket.socket) -> bytes:
+    header = b""
+    while len(header) < 4:
+        part = connection.recv(4 - len(header))
+        if not part:
+            raise RDPShiftError("The server closed the connection during RDP negotiation.")
+        header += part
+    if header[0:2] != b"\x03\x00":
+        raise RDPShiftError("The remote service did not answer as an RDP server.")
+    length = int.from_bytes(header[2:4], "big")
+    if length < 11 or length > 65535:
+        raise RDPShiftError("The RDP server returned an invalid negotiation packet.")
+    packet = header
+    while len(packet) < length:
+        part = connection.recv(length - len(packet))
+        if not part:
+            raise RDPShiftError("The server closed the connection during RDP negotiation.")
+        packet += part
+    return packet
+
+
+def fetch_fingerprint(host: str, port: int) -> bytes:
+    # TPKT + X.224 Connection Request + RDP Negotiation Request.  Request TLS,
+    # CredSSP/NLA, and CredSSP with early user authorization result support.
+    request = bytes.fromhex("030000130ee00000000000010008000b000000")
+    try:
+        with socket.create_connection((host, port), timeout=12) as connection:
+            connection.settimeout(12)
+            connection.sendall(request)
+            response = receive_tpkt(connection)
+            if len(response) < 19 or response[5] != 0xD0:
+                raise RDPShiftError("The RDP server returned an invalid negotiation response.")
+            negotiation = response[-8:]
+            negotiation_type = negotiation[0]
+            if negotiation_type == 3:
+                raise RDPShiftError("The RDP server rejected secure protocol negotiation.")
+            if negotiation_type != 2 or negotiation[2:4] != b"\x08\x00":
+                raise RDPShiftError("The RDP server did not provide a secure protocol response.")
+            selected_protocol = int.from_bytes(negotiation[4:8], "little")
+            if selected_protocol == 0:
+                raise RDPShiftError("The RDP server only supports legacy security without TLS.")
+
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            with context.wrap_socket(connection, server_hostname=host) as tls:
+                certificate = tls.getpeercert(binary_form=True)
+                if not certificate:
+                    raise RDPShiftError("The RDP server did not provide a certificate.")
+                return hashlib.sha256(certificate).digest()
+    except RDPShiftError:
+        raise
+    except (OSError, ssl.SSLError) as exc:
+        raise RDPShiftError("Could not establish a secure connection to the RDP server.") from exc
+
+
+def display_fingerprint(fingerprint: bytes) -> str:
+    return ":".join(f"{byte:02X}" for byte in fingerprint)
+
+
+def confirm_certificate(old: bytes | None, new: bytes) -> bool:
+    qt_application()
+    shown_new = display_fingerprint(new)
+    box = QMessageBox()
+    box.setWindowTitle(TITLE)
+    box.setWindowIcon(QIcon.fromTheme("security-high"))
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    if old is None:
+        box.setText("New remote certificate")
+        box.setInformativeText(
+            "This computer has not been seen before. Verify this SHA-256 certificate "
+            "fingerprint with a trusted source before continuing:\n\n"
+            f"{shown_new}\n\n"
+            "RDPShift will remember it without storing the hostname or certificate."
+        )
+        accept_text = "Trust and connect"
+    else:
+        box.setText("The remote certificate has changed")
+        box.setInformativeText(
+            "WARNING: This can indicate interception. Only continue after independently "
+            "confirming the new fingerprint.\n\n"
+            f"Previously trusted:\n{display_fingerprint(old)}\n\n"
+            f"Presented now:\n{shown_new}"
+        )
+        accept_text = "Trust new certificate"
+
+    accept = box.addButton(accept_text, QMessageBox.ButtonRole.AcceptRole)
+    cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(cancel)
+    box.setEscapeButton(cancel)
+    box.exec()
+    return box.clickedButton() is accept
+
+
+def freerdp_arguments(
+    target: str,
+    fingerprint: bytes,
+    credentials: Credentials,
+    options: ConnectionOptions,
+) -> list[str]:
+    arguments = [
+        f"/v:{target}",
+        f"/cert:deny,fingerprint:sha256:{fingerprint.hex()}",
+        f"/u:{credentials.username}",
+        f"/p:{credentials.password}",
+        "/network:auto",
+        "/mouse:relative:off,grab:off",
+        "/t:RDPShift",
+        "/wm-class:rdp-shift",
+    ]
+    if credentials.domain:
+        arguments.insert(4, f"/d:{credentials.domain}")
+    if options.fullscreen:
+        arguments.append("+f")
+    else:
+        arguments.extend((f"/size:{options.resolution}", "+dynamic-resolution"))
+    if not options.clipboard_text:
+        arguments.append("-clipboard")
+    else:
+        files = "all" if options.clipboard_files else "off"
+        arguments.append(f"/clipboard:direction-to:all,files-to:{files}")
+    return arguments
+
+
+def start_freerdp(
+    target: str,
+    fingerprint: bytes,
+    credentials: Credentials,
+    options: ConnectionOptions,
+    runtime_dir: Path,
+) -> subprocess.Popen:
+    arguments = freerdp_arguments(target, fingerprint, credentials, options)
+    read_fd, write_fd = os.pipe()
+    try:
+        payload = bytearray(("\n".join(arguments) + "\n").encode("utf-8"))
+        os.write(write_fd, payload)
+        payload[:] = b"\0" * len(payload)
+    finally:
+        os.close(write_fd)
+    arguments.clear()
+
+    environment = os.environ.copy()
+    environment["XDG_CONFIG_HOME"] = str(runtime_dir / "config")
+    environment["XDG_CACHE_HOME"] = str(runtime_dir / "cache")
+    environment["XDG_DATA_HOME"] = str(runtime_dir / "data")
+    try:
+        process = subprocess.Popen(
+            [FREERDP, f"/args-from:fd:{read_fd}"],
+            pass_fds=(read_fd,),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=environment,
+        )
+        return process
+    finally:
+        os.close(read_fd)
+
+
+def wait_for_freerdp(process: subprocess.Popen) -> int:
+    """Communicate the expected startup delay, then wait for the RDP session."""
+    qt_application()
+    progress = QProgressDialog(
+        "Signing in and starting the remote desktop…\n"
+        "Windows may take a while to authenticate and prepare the session.",
+        "",
+        0,
+        0,
+    )
+    progress.setWindowTitle(TITLE)
+    progress.setWindowIcon(QIcon.fromTheme("network-connect"))
+    progress.setCancelButton(None)
+    progress.setMinimumDuration(0)
+    progress.setAutoClose(False)
+    progress.show()
+
+    loop = QEventLoop()
+    poll = QTimer()
+    poll.setInterval(100)
+    poll.timeout.connect(lambda: loop.quit() if process.poll() is not None else None)
+    poll.start()
+    QTimer.singleShot(3000, loop.quit)
+    loop.exec()
+    poll.stop()
+    progress.close()
+
+    return process.wait()
+
+
+def main() -> int:
+    if sys.argv[1:] in (["--version"], ["-V"]):
+        print(f"RDPShift {VERSION}")
+        return 0
+    if sys.argv[1:] in (["--help"], ["-h"]):
+        print("usage: rdp-shift [--help] [--version]")
+        return 0
+    if len(sys.argv) > 1:
+        print("rdp-shift: unexpected command-line arguments", file=sys.stderr)
+        return 2
+
+    if not Path(FREERDP).is_file():
+        raise RDPShiftError("XFreeRDP is not installed.")
+
+    (host, port, target, identity), options = get_connection()
+    key = wallet_key()
+    tag = host_tag(key, identity)
+    previous = read_record(key, tag)
+    presented = run_with_progress(
+        "Contacting the remote computer and checking its certificate…\n"
+        "This can take up to 12 seconds.",
+        lambda: fetch_fingerprint(host, port),
+    )
+
+    if previous != presented:
+        if not confirm_certificate(previous, presented):
+            return 0
+        write_record(key, tag, presented)
+
+    credentials = get_credentials()
+    runtime_base = Path(f"/run/user/{os.getuid()}")
+    if not runtime_base.is_dir() or runtime_base.stat().st_uid != os.getuid():
+        raise RDPShiftError("The private per-user runtime directory is unavailable.")
+    runtime_dir = Path(tempfile.mkdtemp(prefix="rdp-shift-", dir=runtime_base))
+    os.chmod(runtime_dir, 0o700)
+    try:
+        try:
+            process = start_freerdp(
+                target, presented, credentials, options, runtime_dir
+            )
+        finally:
+            credentials.clear()
+        return wait_for_freerdp(process)
+    finally:
+        shutil.rmtree(runtime_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except RDPShiftError as error:
+        show_error(str(error))
+        raise SystemExit(1) from None
